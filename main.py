@@ -1,400 +1,428 @@
 #!/usr/bin/env python3
-"""One Image: The Fridge at 3 A.M. — "Sunbathing Under the Bulb".
+"""One Image: The Fridge at 3 A.M. -- "Sunbathing Under the Bulb".
 
-Procedural entry image, drawn entirely at runtime with Pillow.
-No network, no external assets, no randomness, no text.
+Pure-stdlib procedural render (math / os / struct / zlib only -- no Pillow,
+no network, no external assets, no text anywhere in the image).
 
-The joke: the fridge bulb is the food's sun. At 3 a.m. the food is on
-holiday on the shelf — an egg sunbathing on a striped beach towel in
-oversized sunglasses, a carrot under a cocktail umbrella, and a milk
-carton with a sunscreen stripe on its face. A small analog clock on the
-back wall reads 3:00.
+Scene: at 3 a.m. the food treats the fridge bulb as the sun and goes on
+holiday on the shelf. An egg lies on a red/white striped beach towel wearing
+oversized black sunglasses; a carrot stands under a tiny striped cocktail
+umbrella; a milk carton sits up with a white sunscreen stripe across its
+face and a tiny sunscreen bottle beside it. An analog wall clock (hands at
+3:00, no digits) anchors the hour. Deep-navy fridge interior, warm amber
+bulb-as-sun top centre with rays and a warm light pool on the shelf.
 
-Output: 1024x1024 PNG to ./entry.png and /output/entry.png.
-Deterministic: identical bytes on every run.
+Output: exactly one file, $MAKEFUN_OUTPUT_DIR/entry.png (1024x1024),
+deterministic (fixed constants, no randomness, no time).
 """
 
 import math
 import os
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter
+W = 1024
+H = 1024
 
-S = 2  # supersampling factor; draw at 2048, downscale to 1024
-W = 1024 * S
-H = 1024 * S
+OUT_DIR = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+OUT_PATH = os.path.join(OUT_DIR, "entry.png")
 
-# Palette (locked by the brief)
-NAVY_DEEP = (8, 16, 32)
-NAVY = (11, 22, 38)
-NAVY_WALL = (18, 35, 58)
-NAVY_WALL_LIT = (38, 60, 88)
+# ---------------------------------------------------------------- rasterizer
+
+buf = bytearray(W * H * 3)
+
+
+def _idx(x, y):
+    return (y * W + x) * 3
+
+
+def fill_row(x0, x1, y, color, alpha=1.0):
+    """Fill one horizontal run [x0, x1] on row y (clamped)."""
+    if y < 0 or y >= H:
+        return
+    x0 = max(0, x0)
+    x1 = min(W - 1, x1)
+    if x1 < x0:
+        return
+    n = x1 - x0 + 1
+    i = _idx(x0, y)
+    if alpha >= 1.0:
+        buf[i:i + n * 3] = bytes(color) * n
+    elif alpha > 0.0:
+        ia = 1.0 - alpha
+        r, g, b = color
+        for k in range(n):
+            j = i + k * 3
+            buf[j] = int(r * alpha + buf[j] * ia + 0.5)
+            buf[j + 1] = int(g * alpha + buf[j + 1] * ia + 0.5)
+            buf[j + 2] = int(b * alpha + buf[j + 2] * ia + 0.5)
+
+
+def fill_rect(x0, y0, x1, y1, color, alpha=1.0):
+    for y in range(max(0, y0), min(H - 1, y1) + 1):
+        fill_row(x0, x1, y, color, alpha)
+
+
+def vgrad(x0, y0, x1, y1, top, bottom):
+    """Vertical linear gradient fill of a rectangle."""
+    span = max(1, y1 - y0)
+    for y in range(max(0, y0), min(H - 1, y1) + 1):
+        t = (y - y0) / span
+        c = tuple(int(top[k] + (bottom[k] - top[k]) * t + 0.5) for k in range(3))
+        fill_row(x0, x1, y, c)
+
+
+def fill_ellipse(cx, cy, rx, ry, color, alpha=1.0):
+    for y in range(max(0, cy - ry), min(H - 1, cy + ry) + 1):
+        dy = (y - cy) / ry
+        dx = rx * math.sqrt(max(0.0, 1.0 - dy * dy))
+        fill_row(int(math.ceil(cx - dx)), int(math.floor(cx + dx)), y, color, alpha)
+
+
+def fill_circle(cx, cy, r, color, alpha=1.0):
+    fill_ellipse(cx, cy, r, r, color, alpha)
+
+
+def fill_poly(pts, color, alpha=1.0):
+    """Scanline polygon fill (even-odd)."""
+    ys = [p[1] for p in pts]
+    y0 = max(0, int(math.ceil(min(ys))))
+    y1 = min(H - 1, int(math.floor(max(ys))))
+    n = len(pts)
+    for y in range(y0, y1 + 1):
+        xs = []
+        for i in range(n):
+            x0, yp0 = pts[i]
+            x1, yp1 = pts[(i + 1) % n]
+            if (yp0 <= y < yp1) or (yp1 <= y < yp0):
+                t = (y - yp0) / (yp1 - yp0)
+                xs.append(x0 + t * (x1 - x0))
+        xs.sort()
+        for k in range(0, len(xs) - 1, 2):
+            fill_row(int(math.ceil(xs[k])), int(math.floor(xs[k + 1])), y, color, alpha)
+
+
+def rounded_rect(x0, y0, x1, y1, r, color, alpha=1.0):
+    fill_rect(x0 + r, y0, x1 - r, y1, color, alpha)
+    fill_rect(x0, y0 + r, x1, y1 - r, color, alpha)
+    fill_circle(x0 + r, y0 + r, r, color, alpha)
+    fill_circle(x1 - r, y0 + r, r, color, alpha)
+    fill_circle(x0 + r, y1 - r, r, color, alpha)
+    fill_circle(x1 - r, y1 - r, r, color, alpha)
+
+
+def thick_line(x0, y0, x1, y1, w, color, alpha=1.0):
+    """Thick line drawn as stamped circles along the segment."""
+    dx = x1 - x0
+    dy = y1 - y0
+    length = math.hypot(dx, dy)
+    steps = max(1, int(length / max(2.0, w / 3.0)))
+    r = w / 2.0
+    ri = int(math.ceil(r))
+    for s in range(steps + 1):
+        t = s / steps
+        fill_circle(int(x0 + dx * t), int(y0 + dy * t), ri, color, alpha)
+
+
+def arc(cx, cy, rx, ry, a0deg, a1deg, w, color, alpha=1.0):
+    """Arc (angles in degrees, 0 = +x, positive = clockwise in screen space)."""
+    steps = max(4, int(abs(a1deg - a0deg) / 6.0))
+    prev = None
+    for s in range(steps + 1):
+        a = math.radians(a0deg + (a1deg - a0deg) * s / steps)
+        px = int(cx + rx * math.cos(a))
+        py = int(cy + ry * math.sin(a))
+        if prev is not None:
+            thick_line(prev[0], prev[1], px, py, w, color, alpha)
+        prev = (px, py)
+
+
+def glow(cx, cy, rx, ry, color, strength):
+    """Radial warm wash: analytic (1 - d^2)^2 falloff inside a bounded box."""
+    x0 = max(0, cx - rx)
+    x1 = min(W - 1, cx + rx)
+    y0 = max(0, cy - ry)
+    y1 = min(H - 1, cy + ry)
+    r, g, b = color
+    for y in range(y0, y1 + 1):
+        dy = (y - cy) / ry
+        base = y * W
+        for x in range(x0, x1 + 1):
+            dx = (x - cx) / rx
+            d2 = dx * dx + dy * dy
+            if d2 >= 1.0:
+                continue
+            f = 1.0 - d2
+            a = f * f * strength
+            ia = 1.0 - a
+            i = (base + x) * 3
+            buf[i] = int(r * a + buf[i] * ia + 0.5)
+            buf[i + 1] = int(g * a + buf[i + 1] * ia + 0.5)
+            buf[i + 2] = int(b * a + buf[i + 2] * ia + 0.5)
+
+
+def vignette():
+    """Darken the corners with a cheap linear falloff (full-image pass)."""
+    for y in range(H):
+        ny = (y - 512) / 512.0
+        row = y * W
+        for x in range(W):
+            nx = (x - 512) / 512.0
+            nd = nx * nx + ny * ny
+            if nd <= 0.5:
+                continue
+            f = 1.0 - 0.32 * (nd - 0.5)
+            i = (row + x) * 3
+            buf[i] = int(buf[i] * f)
+            buf[i + 1] = int(buf[i + 1] * f)
+            buf[i + 2] = int(buf[i + 2] * f)
+
+
+# ---------------------------------------------------------------- palette
+
+NAVY_TOP = (10, 20, 36)
+NAVY_BOT = (26, 46, 71)
+WALL = (8, 16, 29)
+SHELF = (29, 50, 73)
+SHELF_HI = (46, 74, 102)
+SHELF_FACE = (24, 42, 62)
+LOWER = (13, 25, 42)
+SEAL = (36, 56, 79)
+SEAL_HI = (58, 86, 116)
+JAR = (14, 28, 46)
+JAR_LID = (27, 48, 73)
 AMBER = (255, 196, 107)
 AMBER_DEEP = (255, 158, 61)
-BULB_CORE = (255, 240, 200)
+BULB_CORE = (255, 210, 122)
+BULB_HOT = (255, 233, 168)
+FIXTURE = (42, 54, 70)
 RED = (228, 87, 46)
-WHITE = (255, 255, 255)
-CREAM = (255, 246, 232)
+RED_DARK = (180, 60, 40)
+WHITE = (255, 246, 232)
+CREAM = (237, 230, 214)
+BLACK = (17, 17, 17)
 ORANGE = (244, 132, 43)
-ORANGE_DARK = (214, 104, 26)
-GREEN = (74, 160, 90)
-BLUE = (52, 120, 180)
-BLACK = (10, 10, 14)
+ORANGE_DARK = (217, 106, 26)
+LEAF = (74, 140, 74)
+LEAF_DARK = (52, 110, 60)
+BLUE = (42, 111, 168)
+CARTON = (244, 241, 232)
+CARTON_SHADE = (232, 228, 216)
+BLUSH = (244, 150, 130)
 
 
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+# ---------------------------------------------------------------- scene pieces
+
+def draw_jar(x, base_y, w, h):
+    """Dark jar silhouette sitting on a shelf (base_y = shelf top)."""
+    rounded_rect(x, base_y - h, x + w, base_y, 10, JAR)
+    fill_rect(x + 3, base_y - h - 12, x + w - 3, base_y - h, JAR_LID)
+    fill_rect(x + 6, base_y - h + 6, x + 9, base_y - 6, (38, 62, 88), 0.55)
 
 
-def vgrad(draw, box, top, bottom):
-    """Vertical gradient fill inside box."""
-    x0, y0, x1, y1 = box
-    for y in range(y0, y1):
-        t = (y - y0) / max(1, y1 - y0)
-        draw.line([(x0, y), (x1, y)], fill=lerp(top, bottom, t))
+def draw_clock(cx, cy, r):
+    """Analog wall clock, hands at 3:00 (minute up, hour right). No digits."""
+    fill_circle(cx, cy, r + 6, (31, 42, 56))
+    fill_circle(cx, cy, r, CREAM)
+    for k in range(12):
+        a = math.radians(k * 30.0)
+        x0 = int(cx + (r - 10) * math.sin(a))
+        y0 = int(cy - (r - 10) * math.cos(a))
+        x1 = int(cx + (r - 3) * math.sin(a))
+        y1 = int(cy - (r - 3) * math.cos(a))
+        thick_line(x0, y0, x1, y1, 3, (31, 42, 56))
+    # minute hand: up (12). hour hand: right (3).
+    thick_line(cx, cy, cx, cy - r + 16, 6, BLACK)
+    thick_line(cx, cy, cx + r - 26, cy, 8, BLACK)
+    fill_circle(cx, cy, 6, BLACK)
 
 
-def soft_ellipse(base, box, color, alpha, blur=0):
-    """Draw a translucent ellipse onto base image."""
-    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    d.ellipse(box, fill=color + (alpha,))
-    if blur:
-        layer = layer.filter(ImageFilter.GaussianBlur(blur))
-    base.alpha_composite(layer)
+def draw_bulb(cx, cy):
+    """Fridge bulb as the sun: fixture, 12 rays, glowing bulb."""
+    for k in range(12):
+        a = math.radians(k * 30.0)
+        x0 = int(cx + 82 * math.cos(a))
+        y0 = int(cy + 82 * math.sin(a))
+        x1 = int(cx + 140 * math.cos(a))
+        y1 = int(cy + 140 * math.sin(a))
+        thick_line(x0, y0, x1, y1, 10, AMBER, 0.85)
+    rounded_rect(cx - 50, cy - 110, cx + 50, cy - 56, 10, FIXTURE)
+    fill_rect(cx - 20, cy - 64, cx + 20, cy - 44, (30, 40, 54))
+    fill_circle(cx, cy, 58, AMBER_DEEP)
+    fill_circle(cx, cy, 40, BULB_CORE)
+    fill_circle(cx, cy, 24, BULB_HOT)
+    fill_circle(cx - 18, cy - 20, 10, WHITE, 0.9)
 
 
-def soft_poly(base, points, color, alpha, blur=0):
-    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    d.polygon(points, fill=color + (alpha,))
-    if blur:
-        layer = layer.filter(ImageFilter.GaussianBlur(blur))
-    base.alpha_composite(layer)
+def draw_towel():
+    """Striped beach towel in shallow perspective on the shelf."""
+    top_l, top_r = (250, 712), (774, 712)
+    bot_l, bot_r = (164, 950), (860, 950)
+    bands = 7
+    for i in range(bands):
+        t0 = i / bands
+        t1 = (i + 1) / bands
+
+        def lerp(p, q, t):
+            return (int(p[0] + (q[0] - p[0]) * t), int(p[1] + (q[1] - p[1]) * t))
+
+        quad = [lerp(top_l, bot_l, t0), lerp(top_r, bot_r, t0),
+                lerp(top_r, bot_r, t1), lerp(top_l, bot_l, t1)]
+        fill_poly(quad, RED if i % 2 == 0 else WHITE)
+    thick_line(top_l[0], top_l[1], top_r[0], top_r[1], 6, RED_DARK)
+    thick_line(bot_l[0], bot_l[1], bot_r[0], bot_r[1], 6, RED_DARK)
+    thick_line(top_l[0], top_l[1], bot_l[0], bot_l[1], 6, RED_DARK)
+    thick_line(top_r[0], top_r[1], bot_r[0], bot_r[1], 6, RED_DARK)
 
 
-def draw_clock(d, cx, cy, r):
-    """Small analog wall clock, hands at 3:00. No digits, no text."""
-    # rim + face
-    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(30, 42, 60),
-              outline=(200, 210, 225), width=6 * S)
-    d.ellipse([cx - r + 10 * S, cy - r + 10 * S, cx + r - 10 * S,
-               cy + r - 10 * S], fill=(235, 240, 245))
-    # tick marks
-    for i in range(12):
-        a = math.radians(i * 30)
-        r1 = r - 22 * S
-        r2 = r - 34 * S
-        w = 5 * S if i % 3 == 0 else 3 * S
-        d.line([(cx + r1 * math.sin(a), cy - r1 * math.cos(a)),
-                (cx + r2 * math.sin(a), cy - r2 * math.cos(a))],
-               fill=(40, 50, 65), width=w)
-    # hour hand -> 3 o'clock (right), minute hand -> 12 (up)
-    d.line([(cx, cy), (cx + (r - 45 * S), cy)], fill=(25, 32, 45),
-           width=9 * S)
-    d.line([(cx, cy), (cx, cy - (r - 35 * S))], fill=(25, 32, 45),
-           width=7 * S)
-    d.ellipse([cx - 9 * S, cy - 9 * S, cx + 9 * S, cy + 9 * S],
-              fill=(25, 32, 45))
+def draw_egg(cx, cy):
+    """Egg lying on the towel, oversized black sunglasses, tiny smile."""
+    fill_ellipse(cx, cy, 100, 64, WHITE)
+    fill_ellipse(cx, cy + 18, 78, 38, (232, 217, 184), 0.35)
+    # sunglasses
+    fill_ellipse(cx - 50, cy - 16, 40, 30, BLACK)
+    fill_ellipse(cx + 50, cy - 16, 40, 30, BLACK)
+    thick_line(cx - 10, cy - 16, cx + 10, cy - 16, 8, BLACK)
+    thick_line(cx - 90, cy - 16, cx - 108, cy - 24, 7, BLACK)
+    thick_line(cx + 90, cy - 16, cx + 108, cy - 24, 7, BLACK)
+    fill_ellipse(cx - 62, cy - 26, 10, 6, WHITE, 0.85)
+    fill_ellipse(cx + 38, cy - 26, 10, 6, WHITE, 0.85)
+    # blush + tiny smile
+    fill_ellipse(cx - 76, cy + 12, 12, 7, BLUSH, 0.6)
+    fill_ellipse(cx + 76, cy + 12, 12, 7, BLUSH, 0.6)
+    arc(cx, cy + 24, 16, 10, 15, 165, 5, BLACK)
 
 
-def draw_bulb(d, base, cx, cy):
-    """Bulb fixture + glowing bulb + sun rays. Brightest element."""
-    # ceiling fixture mount
-    d.rounded_rectangle([cx - 150 * S, cy - 150 * S, cx + 150 * S,
-                         cy - 105 * S], radius=18 * S, fill=(38, 48, 62))
-    d.rectangle([cx - 90 * S, cy - 108 * S, cx + 90 * S, cy - 78 * S],
-                fill=(22, 30, 44))
-    # sun rays (short, warm, behind the bulb)
-    for i in range(12):
-        a = math.radians(i * 30 + 15)
-        r1 = 118 * S
-        r2 = 168 * S if i % 2 == 0 else 148 * S
-        tip_w = 26 * S
-        px, py = math.sin(a), -math.cos(a)
-        qx, qy = math.cos(a), math.sin(a)
-        base_xy = (cx + px * r1, cy + py * r1)
-        tip = (cx + px * r2, cy + py * r2)
-        left = (base_xy[0] + qx * tip_w, base_xy[1] + qy * tip_w)
-        right = (base_xy[0] - qx * tip_w, base_xy[1] - qy * tip_w)
-        soft_poly(base, [left, tip, right], AMBER_DEEP, 200)
-    # halo: layered translucent ellipses
-    for rr, al in ((260, 26), (210, 40), (165, 60)):
-        soft_ellipse(base, [cx - rr * S, cy - rr * S, cx + rr * S,
-                            cy + rr * S], AMBER, al, blur=18 * S)
-    # bulb glass: outer glow ring + bright core
-    d.ellipse([cx - 105 * S, cy - 105 * S, cx + 105 * S, cy + 105 * S],
-              fill=AMBER_DEEP)
-    d.ellipse([cx - 88 * S, cy - 88 * S, cx + 88 * S, cy + 88 * S],
-              fill=AMBER)
-    d.ellipse([cx - 62 * S, cy - 62 * S, cx + 62 * S, cy + 62 * S],
-              fill=BULB_CORE)
-    # filament hint
-    d.arc([cx - 34 * S, cy - 30 * S, cx + 34 * S, cy + 34 * S],
-          start=200, end=340, fill=(255, 170, 60), width=7 * S)
-    # socket neck
-    d.rectangle([cx - 42 * S, cy - 118 * S, cx + 42 * S, cy - 88 * S],
-                fill=(52, 62, 78))
-
-
-def draw_umbrella(d, x, top_y, stick_bottom):
-    """Striped cocktail umbrella: scalloped canopy + thin stick."""
-    # stick
-    d.line([(x, top_y), (x, stick_bottom)], fill=(210, 180, 140),
-           width=8 * S)
-    r = 150 * S
-    cx, cy = x, top_y
-    # canopy: alternating red/white pie wedges
+def draw_carrot(bx, base_y):
+    """Carrot standing under a striped cocktail umbrella."""
+    # leaves
+    thick_line(bx, base_y - 210, bx - 26, base_y - 258, 12, LEAF)
+    thick_line(bx, base_y - 210, bx, base_y - 266, 12, LEAF_DARK)
+    thick_line(bx, base_y - 210, bx + 26, base_y - 256, 12, LEAF)
+    # body: tapered, tip at the bottom
+    fill_poly([(bx - 27, base_y - 212), (bx + 27, base_y - 212),
+               (bx + 13, base_y - 32), (bx, base_y), (bx - 13, base_y - 32)],
+              ORANGE)
+    arc(bx, base_y - 110, 24, 9, 200, 340, 6, ORANGE_DARK, 0.85)
+    arc(bx, base_y - 70, 18, 8, 200, 340, 6, ORANGE_DARK, 0.85)
+    # umbrella: pole + striped fan canopy
+    thick_line(bx, base_y - 212, bx, base_y - 330, 6, (120, 90, 60))
+    ax, ay, rx, ry = bx, base_y - 330, 118, 62
     for i in range(8):
         a0 = 180 + i * 22.5
-        col = RED if i % 2 == 0 else WHITE
-        d.pieslice([cx - r, cy - r, cx + r, cy + r], start=a0,
-                   end=a0 + 22.5, fill=col)
-    # scalloped rim: small circles along the arc
-    for i in range(9):
-        a = math.radians(180 + i * 22.5)
-        sx = cx + r * math.cos(a)
-        sy = cy + r * math.sin(a) * 0.96
-        d.ellipse([sx - 16 * S, sy - 12 * S, sx + 16 * S, sy + 12 * S],
-                  fill=RED if i % 2 == 0 else WHITE)
-    # canopy outline + tip
-    d.arc([cx - r, cy - r, cx + r, cy + r], start=180, end=360,
-          fill=(120, 50, 30), width=6 * S)
-    d.ellipse([cx - 10 * S, cy - r - 16 * S, cx + 10 * S, cy - r + 16 * S],
-              fill=(120, 50, 30))
+        a1 = 180 + (i + 1) * 22.5
+        pts = [(ax, ay)]
+        for s in range(5):
+            a = math.radians(a0 + (a1 - a0) * s / 4.0)
+            pts.append((int(ax + rx * math.cos(a)), int(ay + ry * math.sin(a))))
+        fill_poly(pts, RED if i % 2 == 0 else WHITE)
+        # scalloped rim bead at the wedge edge
+        a = math.radians(a1)
+        fill_circle(int(ax + rx * math.cos(a)), int(ay + ry * math.sin(a)),
+                    9, RED if i % 2 == 0 else WHITE)
+    fill_circle(bx, ay - ry, 7, RED)
 
 
-def draw_egg(d, cx, cy, rx, ry):
-    """Egg lying on its side, oversized sunglasses, tiny smile."""
-    # soft contact shadow under egg
-    d.ellipse([cx - rx, cy + ry - 26 * S, cx + rx, cy + ry + 26 * S],
-              fill=(0, 0, 0, 0))  # placeholder no-op keep order
-    # body
-    d.ellipse([cx - rx, cy - ry, cx + rx, cy + ry], fill=CREAM,
-              outline=(214, 190, 160), width=5 * S)
-    # warm rim light on the bulb side (top)
-    d.arc([cx - rx + 12 * S, cy - ry + 10 * S, cx + rx - 12 * S,
-           cy + ry - 30 * S], start=200, end=340, fill=(255, 205, 140),
-          width=14 * S)
-    # oversized sunglasses: two big black lenses + bridge + arms
-    ly = cy - ry * 0.42
-    lw, lh = 118 * S, 82 * S
-    gap = 34 * S
-    for sx in (cx - gap - lw, cx + gap):
-        d.rounded_rectangle([sx, ly - lh / 2, sx + lw, ly + lh / 2],
-                            radius=34 * S, fill=BLACK)
-        # lens shine
-        d.line([(sx + 22 * S, ly + lh / 2 - 18 * S),
-                (sx + lw - 30 * S, ly - lh / 2 + 22 * S)],
-               fill=(120, 130, 145), width=9 * S)
-    d.line([(cx - gap, ly), (cx + gap, ly)], fill=BLACK, width=14 * S)
-    d.line([(cx - gap - lw, ly), (cx - gap - lw - 52 * S, ly - 26 * S)],
-           fill=BLACK, width=12 * S)
-    d.line([(cx + gap + lw, ly), (cx + gap + lw + 52 * S, ly - 26 * S)],
-           fill=BLACK, width=12 * S)
-    # tiny contented smile below the glasses
-    d.arc([cx - 46 * S, cy + ry * 0.18, cx + 46 * S, cy + ry * 0.62],
-          start=15, end=165, fill=(150, 110, 85), width=8 * S)
+def draw_milk(x0, y_top, x1, y_bot):
+    """Milk carton sitting up, white sunscreen stripe, tiny smile."""
+    rounded_rect(x0, y_top, x1, y_bot, 12, CARTON)
+    # gable roof
+    mx = (x0 + x1) // 2
+    fill_poly([(x0, y_top), (x1, y_top), (mx, y_top - 54)], CARTON_SHADE)
+    thick_line(mx, y_top - 54, mx, y_top, 3, (201, 194, 178))
+    # blue label band
+    fill_rect(x0, y_bot - 52, x1, y_bot - 18, BLUE)
+    # face: eyes, sunscreen stripe across the "nose", smile
+    fill_circle(mx - 17, y_top + 42, 6, BLACK)
+    fill_circle(mx + 17, y_top + 42, 6, BLACK)
+    fill_poly([(x0 + 7, y_top + 62), (x1 - 7, y_top + 56),
+               (x1 - 7, y_top + 82), (x0 + 7, y_top + 88)], WHITE)
+    arc(mx, y_top + 112, 16, 10, 15, 165, 5, BLACK)
 
 
-def draw_carrot(d, cx, base_y):
-    """Carrot standing upright, green leafy top."""
-    top_y = base_y - 300 * S
-    # leaves
-    for dx, tilt, ln in ((-52, -28, 120), (-14, -8, 150), (26, 12, 140),
-                         (58, 30, 105)):
-        lx = cx + dx * S
-        d.polygon([(lx, top_y + 30 * S),
-                   (lx + tilt * S, top_y - ln * S),
-                   (lx + 26 * S, top_y + 26 * S)], fill=GREEN)
-    d.polygon([(cx - 30 * S, top_y + 44 * S), (cx + 30 * S, top_y + 44 * S),
-               (cx + 12 * S, top_y + 6 * S), (cx - 12 * S, top_y + 6 * S)],
-              fill=(46, 120, 66))
-    # tapered body
-    d.polygon([(cx - 78 * S, top_y + 40 * S), (cx + 78 * S, top_y + 40 * S),
-               (cx + 16 * S, base_y), (cx - 16 * S, base_y)],
-              fill=ORANGE)
-    # ridge lines
-    for i, yy in enumerate((0.35, 0.55, 0.75)):
-        y = top_y + (base_y - top_y) * yy
-        half = 78 * S * (1 - yy) + 16 * S * yy
-        d.line([(cx - half + 18 * S, y), (cx + half - 18 * S, y)],
-               fill=ORANGE_DARK, width=7 * S)
-    # happy closed eyes + smile
-    ey = top_y + 108 * S
-    for ex in (cx - 34 * S, cx + 34 * S):
-        d.arc([ex - 16 * S, ey - 12 * S, ex + 16 * S, ey + 12 * S],
-              start=180, end=360, fill=(120, 60, 10), width=7 * S)
-    d.arc([cx - 26 * S, ey + 26 * S, cx + 26 * S, ey + 58 * S],
-          start=15, end=165, fill=(120, 60, 10), width=7 * S)
-
-
-def draw_milk(d, x0, y0, x1, y1):
-    """Milk carton with a white sunscreen stripe across its face.
-
-    All features placed as fractions of the carton height so they
-    always land on the carton body.
-    """
-    h = y1 - y0
-    # gable top
-    d.polygon([(x0, y0 + 0.14 * h), (x1, y0 + 0.14 * h),
-               ((x0 + x1) / 2 + 60 * S, y0),
-               ((x0 + x1) / 2 - 60 * S, y0)], fill=(225, 235, 245))
-    d.polygon([(x0, y0 + 0.14 * h), (x1, y0 + 0.14 * h),
-               ((x0 + x1) / 2 + 60 * S, y0)],
-              fill=(205, 218, 232))
-    # body
-    d.rectangle([x0, y0 + 0.14 * h, x1, y1], fill=(245, 248, 252),
-                outline=(190, 200, 212), width=4 * S)
-    # blue band
-    d.rectangle([x0, y0 + 0.22 * h, x1, y0 + 0.34 * h], fill=BLUE)
-    # face: eyes above the stripe, smile below
-    cx = (x0 + x1) / 2
-    ey = y0 + 0.52 * h
-    for ex in (cx - 52 * S, cx + 52 * S):
-        d.ellipse([ex - 13 * S, ey - 15 * S, ex + 13 * S, ey + 15 * S],
-                  fill=(30, 40, 55))
-    # sunscreen stripe: thick white band across the "nose"
-    sy = y0 + 0.62 * h
-    d.rounded_rectangle([x0 + 22 * S, sy, x1 - 22 * S, sy + 0.10 * h],
-                        radius=24 * S, fill=WHITE,
-                        outline=(200, 205, 210), width=3 * S)
-    d.arc([cx - 34 * S, sy + 0.13 * h, cx + 34 * S, sy + 0.21 * h],
-          start=15, end=165, fill=(30, 40, 55), width=7 * S)
-    # warm rim light on the bulb side
-    d.line([(x0 + 6 * S, y0 + 0.16 * h), (x0 + 6 * S, y1 - 10 * S)],
-           fill=(255, 205, 140), width=8 * S)
-
-
-def draw_sunscreen_bottle(d, x, base_y):
+def draw_sunscreen(x0, y0, x1, y1):
     """Tiny sunscreen bottle beside the milk carton."""
-    w, h = 64 * S, 120 * S
-    d.rounded_rectangle([x, base_y - h, x + w, base_y], radius=16 * S,
-                        fill=WHITE, outline=(190, 195, 200), width=4 * S)
-    d.rectangle([x + 16 * S, base_y - h - 34 * S, x + w - 16 * S,
-                 base_y - h + 6 * S], fill=(255, 140, 60))
-    d.rectangle([x + 8 * S, base_y - h + 34 * S, x + w - 8 * S,
-                 base_y - h + 62 * S], fill=(255, 140, 60))
+    rounded_rect(x0, y0, x1, y1, 8, WHITE)
+    fill_rect(x0 + 10, y0 - 16, x1 - 10, y0 + 2, ORANGE)
+    fill_rect(x0, y0 + 26, x1, y0 + 44, RED)
 
 
-def build():
-    img = Image.new("RGBA", (W, H), NAVY_DEEP + (255,))
-    d = ImageDraw.Draw(img)
+def draw_scene():
+    # back wall: deep-navy vertical gradient + darker side walls
+    vgrad(0, 0, W - 1, H - 1, NAVY_TOP, NAVY_BOT)
+    fill_poly([(0, 0), (96, 0), (64, H - 1), (0, H - 1)], WALL)
+    fill_poly([(W - 1, 0), (928, 0), (960, H - 1), (W - 1, H - 1)], WALL)
+    # door-seal edge, right
+    fill_rect(988, 0, W - 1, H - 1, SEAL)
+    fill_rect(984, 0, 988, H - 1, SEAL_HI)
 
-    # --- back wall gradient (colder at edges, warmer near bulb) ---
-    vgrad(d, (0, 0, W, H), (10, 20, 38), (16, 30, 52))
-    soft_ellipse(img, [W * 0.18, -H * 0.12, W * 0.82, H * 0.42],
-                 (70, 105, 150), 60, blur=60 * S)
+    # upper shelf + jar silhouettes in shadow
+    fill_rect(0, 330, W - 1, 354, SHELF)
+    fill_rect(0, 330, W - 1, 334, SHELF_HI)
+    draw_jar(120, 330, 52, 78)
+    draw_jar(190, 330, 60, 96)
+    draw_jar(265, 330, 48, 66)
+    draw_jar(760, 330, 56, 88)
+    draw_jar(835, 330, 50, 70)
+    draw_jar(905, 330, 62, 100)
 
-    # --- side walls: darker, with a door-seal edge on the right ---
-    d.polygon([(0, 0), (150 * S, 0), (110 * S, H), (0, H)], fill=(6, 12, 24))
-    d.polygon([(W, 0), (W - 150 * S, 0), (W - 110 * S, H), (W, H)],
-              fill=(6, 12, 24))
-    d.line([(W - 150 * S, 0), (W - 110 * S, H)], fill=(60, 74, 96),
-           width=5 * S)
-    d.line([(W - 128 * S, 0), (W - 92 * S, H)], fill=(30, 40, 58),
-           width=10 * S)
+    # main shelf: face band + lower dark wall + shadow jars at the edges
+    fill_rect(0, 700, W - 1, 756, SHELF_FACE)
+    fill_rect(0, 700, W - 1, 706, SHELF_HI)
+    fill_rect(0, 756, W - 1, H - 1, LOWER)
+    draw_jar(48, 700, 56, 60)
+    draw_jar(920, 700, 60, 72)
 
-    # --- upper shelf line + dark jar silhouettes on it ---
-    shelf_y = 430 * S
-    d.rectangle([120 * S, shelf_y, W - 140 * S, shelf_y + 26 * S],
-                fill=(26, 40, 60))
-    d.line([(120 * S, shelf_y), (W - 140 * S, shelf_y)],
-           fill=(90, 108, 132), width=4 * S)
-    # jars in shadow on the upper shelf (left + right edges only)
-    for jx, jw, jh in ((210, 120, 150), (W - 420 * S, 110, 170),
-                       (W - 270 * S, 130, 140)):
-        d.rounded_rectangle([jx, shelf_y - jh * S, jx + jw * S, shelf_y],
-                            radius=18 * S, fill=(13, 24, 42))
+    # the beach: striped towel on the shelf
+    draw_towel()
 
-    # --- analog clock, top-left, hands at 3:00 ---
-    draw_clock(d, 300 * S, 300 * S, 105 * S)
+    # warm light pool on the shelf under the bulb
+    glow(512, 830, 400, 120, (255, 180, 90), 0.30)
+    # warm glow wash from the bulb over the upper wall
+    glow(512, 160, 340, 330, (255, 179, 92), 0.42)
 
-    # --- bulb / sun, top centre ---
-    bulb_cx, bulb_cy = W // 2, 190 * S
-    # big warm glow wash over the whole upper middle
-    soft_ellipse(img, [bulb_cx - 620 * S, -80 * S, bulb_cx + 620 * S,
-                       700 * S], AMBER, 46, blur=50 * S)
-    draw_bulb(d, img, bulb_cx, bulb_cy)
+    # 3 a.m. anchor: analog clock, top-left
+    draw_clock(150, 150, 60)
 
-    # --- main shelf ("the beach") ---
-    shelf_top = 700 * S
-    d.rectangle([100 * S, shelf_top, W - 120 * S, shelf_top + 34 * S],
-                fill=(30, 46, 68))
-    d.line([(100 * S, shelf_top), (W - 120 * S, shelf_top)],
-           fill=(120, 140, 168), width=5 * S)
-    # warm light pool on the shelf under the bulb (drawn after the
-    # dark shelf face so the towel zone glows, not the dark below it)
-    d.rectangle([100 * S, shelf_top + 34 * S, W - 120 * S, H],
-                fill=(10, 19, 34))
-    soft_ellipse(img, [bulb_cx - 640 * S, shelf_top - 60 * S,
-                       bulb_cx + 640 * S, shelf_top + 300 * S],
-                 AMBER, 110, blur=40 * S)
+    # the sun: fridge bulb, top centre
+    draw_bulb(512, 168)
 
-    # --- beach towel: bold red/white stripes, shallow perspective ---
-    top_l, top_r = 300 * S, W - 300 * S
-    bot_l, bot_r = 210 * S, W - 210 * S
-    top_y, bot_y = shelf_top + 34 * S, 905 * S
-    towel = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    td = ImageDraw.Draw(towel)
-    td.polygon([(top_l, top_y), (top_r, top_y), (bot_r, bot_y),
-                (bot_l, bot_y)], fill=WHITE)
-    # stripes: 7 bands across the trapezoid
-    for i in range(7):
-        t0, t1 = i / 7, (i + 1) / 7
-        if i % 2 == 0:
-            continue
-        x0t = top_l + (top_r - top_l) * t0
-        x1t = top_l + (top_r - top_l) * t1
-        x0b = bot_l + (bot_r - bot_l) * t0
-        x1b = bot_l + (bot_r - bot_l) * t1
-        td.polygon([(x0t, top_y), (x1t, top_y), (x1b, bot_y),
-                    (x0b, bot_y)], fill=RED)
-    # fringe at the near edge
-    for i in range(24):
-        fx = bot_l + (bot_r - bot_l) * (i + 0.5) / 24
-        td.line([(fx, bot_y), (fx, bot_y + 22 * S)], fill=RED, width=6 * S)
-    img.alpha_composite(towel)
-    # towel outline
-    d.line([(top_l, top_y), (top_r, top_y), (bot_r, bot_y),
-            (bot_l, bot_y), (top_l, top_y)], fill=(150, 60, 40),
-           width=5 * S)
+    # the holidaymakers
+    draw_milk(255, 700, 355, 880)
+    draw_sunscreen(200, 822, 240, 880)
+    draw_egg(455, 838)
+    draw_carrot(715, 878)
 
-    # --- characters on the towel ---
-    shelf_floor = 880 * S
-    # carrot (left) + cocktail umbrella
-    carrot_x = 470 * S
-    draw_carrot(d, carrot_x, shelf_floor)
-    draw_umbrella(d, carrot_x, 560 * S, 640 * S)
-    # egg (centre, hero) lying on the towel
-    draw_egg(d, W // 2 + 10 * S, 800 * S, 195 * S, 125 * S)
-    # milk carton (right) + sunscreen bottle
-    draw_milk(d, 1400, 560 * S, 1630, shelf_floor)
-    draw_sunscreen_bottle(d, 1670, shelf_floor)
+    vignette()
 
-    # --- vignette: corners fall to near-black ---
-    vig = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    vd = ImageDraw.Draw(vig)
-    vd.ellipse([-W * 0.25, -H * 0.25, W * 1.25, H * 1.25],
-               outline=(0, 0, 0, 0))
-    # darken corners with four translucent black ellipses
-    for box in ([-W * 0.45, -H * 0.45, W * 0.28, H * 0.28],
-                [W * 0.72, -H * 0.45, W * 1.45, H * 0.28],
-                [-W * 0.45, H * 0.72, W * 0.28, H * 1.45],
-                [W * 0.72, H * 0.72, W * 1.45, H * 1.45]):
-        soft_ellipse(vig, box, (0, 0, 0), 110, blur=40 * S)
-    img.alpha_composite(vig)
 
-    # downscale to final 1024x1024 and save (no metadata -> deterministic)
-    out = img.convert("RGB").resize((1024, 1024), Image.LANCZOS)
-    return out
+# ---------------------------------------------------------------- PNG encoder
+
+def _chunk(kind, data):
+    out = struct.pack(">I", len(data)) + kind + data
+    return out + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+
+def png_bytes():
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    raw = bytearray()
+    for y in range(H):
+        raw.append(0)  # filter: None
+        raw += buf[y * W * 3:(y + 1) * W * 3]
+    idat = zlib.compress(bytes(raw), 6)
+    return (b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", idat)
+            + _chunk(b"IEND", b""))
 
 
 def main():
-    out = build()
-    out.save("entry.png", format="PNG")
-    os.makedirs("/output", exist_ok=True)
-    out.save("/output/entry.png", format="PNG")
-    print("wrote entry.png and /output/entry.png")
+    draw_scene()
+    data = png_bytes()
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(OUT_PATH, "wb") as f:
+        f.write(data)
+    os.chmod(OUT_PATH, 0o644)
 
 
 if __name__ == "__main__":
